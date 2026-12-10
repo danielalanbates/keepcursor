@@ -552,6 +552,11 @@ final class CursorSizeMenuView: NSView {
 // MARK: - Application Delegate
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// Automatic re-link of the mouse (CGAssociateMouseAndMouseCursorPosition on a
+    /// backoff timer, up to every 120 s). WoW reads the jump as camera movement, so it is
+    /// OFF (owner request 2026-12-10: no mouse movement from the app). The explicit
+    /// rescue hotkey still re-links on demand, and the visibility restore is unchanged.
+    static let automaticReconnect = false
     private var statusItem: NSStatusItem!
     private var menu = NSMenu()
     private var gameLoopTimer: Timer?
@@ -780,11 +785,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             reconnectVerification = nil
         }
         guard settings.enabled, isTarget else { return }
-        if startupReconnectRequested {
+        if startupReconnectRequested && AppDelegate.automaticReconnect {
             if startupRecoveryPID == nil { startupRecoveryPID = targetPID }
             recovery.requestReconnect()
         }
-        if recovery.attemptReconnect(enabled: settings.enabled, isTarget: isTarget,
+        if AppDelegate.automaticReconnect, recovery.attemptReconnect(enabled: settings.enabled, isTarget: isTarget,
                                      buttons: buttons, now: now, reconnect: {
             let result = CursorFixer.reconnectMouse(expectedPID: targetPID)
             if result != .deferred {
