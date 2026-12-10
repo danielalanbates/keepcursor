@@ -38,6 +38,7 @@ final class CaptureUnlocker {
     private var retryTimer: Timer?
     private var frontIsWoW = false
     private var frontPID: pid_t?
+    private var tapEvents = 0, monEvents = 0, lastTapEvent = 0.0, beatAt = 0.0, reenables = 0
     var isEnabled: () -> Bool = { true }
     var onChange: () -> Void = {}
 
@@ -54,16 +55,19 @@ final class CaptureUnlocker {
         }
         promptOncePerVersion()
         installTap()
-        if tap == nil { installFallback() }
+        installFallback()
         // Grants made later take effect without a relaunch; tick also expires verifies.
         retryTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self else { return }
-            if self.tap == nil, self.inputMonitoringGranted {
-                self.installTap()
-                if self.tap != nil, let m = self.fallbackMonitor {
-                    NSEvent.removeMonitor(m)
-                    self.fallbackMonitor = nil
-                }
+            if self.tap == nil, self.inputMonitoringGranted { self.installTap() }
+            if let t = self.tap, !CGEvent.tapIsEnabled(tap: t) {
+                if self.inputMonitoringGranted { CGEvent.tapEnable(tap: t, enable: true); self.reenables += 1; if self.reenables <= 3 { KCLog.write("event tap was disabled; re-enabled") } }
+                else { CFMachPortInvalidate(t); self.tap = nil; KCLog.write("tap dropped (no Input Monitoring); using NSEvent monitor") }
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            if self.frontIsWoW, now - self.beatAt >= 300 {
+                self.beatAt = now
+                KCLog.write("heartbeat WoW-front tapEvents=\(self.tapEvents) monitorEvents=\(self.monEvents) accessibility=\(self.accessibilityGranted) inputMonitoring=\(self.inputMonitoringGranted)")
             }
             if self.detector.tick(now: ProcessInfo.processInfo.systemUptime) == .verifyFailed {
                 KCLog.write("unlock NOT verified within \(CapturedPointerDetector.verifyWindow)s (pointer still frozen); next cooldown \(Int(self.detector.cooldown))s")
@@ -105,6 +109,8 @@ final class CaptureUnlocker {
                 } else {
                     let dx = Double(event.getIntegerValueField(.mouseEventDeltaX))
                     let dy = Double(event.getIntegerValueField(.mouseEventDeltaY))
+                    me.tapEvents += 1
+                    me.lastTapEvent = ProcessInfo.processInfo.systemUptime
                     me.handleMotion(delta: hypot(dx, dy))
                 }
                 return Unmanaged.passUnretained(event)
@@ -118,7 +124,12 @@ final class CaptureUnlocker {
 
     private func installFallback() {
         fallbackMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] e in
-            self?.handleMotion(delta: hypot(e.deltaX, e.deltaY))
+            guard let self else { return }
+            self.monEvents += 1
+            // Only drive detection when the tap is silent (no permission / disabled).
+            if ProcessInfo.processInfo.systemUptime - self.lastTapEvent > 1.0 {
+                self.handleMotion(delta: hypot(e.deltaX, e.deltaY))
+            }
         }
     }
 
