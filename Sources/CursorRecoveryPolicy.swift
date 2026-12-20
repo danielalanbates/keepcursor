@@ -154,14 +154,20 @@ struct CursorRecoveryPolicy {
 
     /// The callback is invoked only when the current focus and buttons allow it.
     /// A failed final live-input check does not consume the retry interval.
+    /// captureSuspected covers WoW leaving the pointer captured while the
+    /// global visibility flag still reads visible: repair anyway, throttled.
     mutating func attemptRestore(
         enabled: Bool, isTarget: Bool, buttons: Int, cursorVisible: Bool,
-        now: Double, manual: Bool = false, restore: () -> Bool
+        now: Double, manual: Bool = false, captureSuspected: Bool = false,
+        restore: () -> Bool
     ) -> Bool {
         guard enabled, isTarget, buttons == 0 else { return false }
-        if !manual {
+        if !manual, !captureSuspected {
             guard let idleSince, now - idleSince >= Self.releaseGracePeriod,
                   !cursorVisible, now - lastRecovery >= Self.recoveryInterval else { return false }
+        } else if !manual {
+            guard let idleSince, now - idleSince >= Self.releaseGracePeriod,
+                  now - lastRecovery >= Self.recoveryInterval else { return false }
         }
         guard restore() else { return false }
         lastRecovery = now
@@ -178,12 +184,14 @@ struct CursorRecoveryPolicy {
 
     mutating func shouldShowOverlay(
         enabled: Bool, isTarget: Bool, overlayEnabled: Bool, buttons: Int,
-        cursorVisible: Bool, now: Double
+        cursorVisible: Bool, now: Double, captureSuspected: Bool = false
     ) -> Bool {
         // KeepCursor's own once-a-second visibility repair can flip the global
         // flag for a frame before WoW hides its cursor again; ignore that blip so
-        // the backup pointer does not blink.
-        let visible = cursorVisible && now - lastRecovery >= Self.ownRepairBlip
+        // the backup pointer does not blink. A suspected pointer capture (WoW
+        // frontmost, deltas arriving, position frozen) counts as hidden even
+        // when the global flag still reads visible.
+        let visible = cursorVisible && !captureSuspected && now - lastRecovery >= Self.ownRepairBlip
         guard enabled, isTarget, overlayEnabled, buttons == 0, !visible else {
             hiddenReleasedSince = nil
             return false

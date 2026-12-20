@@ -578,6 +578,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastRescueResult: Int32?
     private var lastRescuePID: pid_t?
     private var gameTicks = 0
+    private var captureFallbackUntil = -Double.infinity
     private var physicalMotionEvents = 0
     private var lastDiagnosticsWrite = -Double.infinity
     private let diagnosticsURL: URL? = {
@@ -634,7 +635,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         writeDiagnostics(force: true)
     }
 
-    private func attemptRestore(manual: Bool = false) {
+    private func attemptRestore(manual: Bool = false, captureSuspected: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
         let buttons = NSEvent.pressedMouseButtons
         recovery.observe(buttons: buttons, now: now)
@@ -645,6 +646,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             cursorVisible: CursorFixer.isCursorVisible(),
             now: now,
             manual: manual,
+            captureSuspected: captureSuspected,
             restore: { CursorFixer.restoreVisibility() }
         ) {
             noteRestore(flash: manual)
@@ -751,7 +753,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if mouse != lastNativePosition {
             recovery.nativePointerMoved()
             lastNativePosition = mouse
+            captureFallbackUntil = -Double.infinity
         }
+
+        // A capture the detector is verifying (or just verified but still
+        // frozen) counts as a hidden cursor even when the global visibility
+        // flag still reads visible. The latch survives the 2 s verify window
+        // so the backup pointer and visibility repair persist while frozen.
+        if captureUnlocker.detector.verifying {
+            captureFallbackUntil = now + CapturedPointerDetector.verifyWindow
+        }
+        let captureSuspected = captureUnlocker.detector.verifying || now < captureFallbackUntil
 
         // Show the backup pointer only while the game's own cursor is hidden
         // (CGCursorIsVisible reads WindowServer's global state, so it sees WoW
@@ -766,7 +778,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 overlayEnabled: settings.alwaysVisibleOverlay,
                 buttons: buttons,
                 cursorVisible: CursorFixer.isCursorVisible(),
-                now: now
+                now: now,
+                captureSuspected: captureSuspected
             )
         )
 
@@ -805,7 +818,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Repair a missing native cursor only after release has settled. Visibility
         // repairs are limited to once per second, without association or warps.
-        attemptRestore()
+        // A suspected capture repairs even when the visibility flag reads visible.
+        attemptRestore(captureSuspected: captureSuspected)
         if settings.keepSize, buttons == 0 {
             SkyLightCursor.enforceScale(Float(settings.cursorScale))
         }
@@ -976,6 +990,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func appActivated(_ note: Notification) {
         activationGeneration += 1
         recovery.reset()
+        captureFallbackUntil = -Double.infinity
         CursorOverlayController.shared.hide()
         guard settings.enabled,
               let app = note.userInfo?[NSWorkspace.applicationUserInfoKey]
@@ -1012,6 +1027,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.enabled.toggle()
         activationGeneration += 1
         recovery.reset()
+        captureFallbackUntil = -Double.infinity
         startupReconnectRequested = false
         startupRecoveryPID = nil
         if !settings.enabled { CursorOverlayController.shared.hide() }
