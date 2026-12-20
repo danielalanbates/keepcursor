@@ -4,7 +4,9 @@ Keep the cursor visible in World of Warcraft on macOS after Command-Tab or a cur
 
 A small menu-bar helper from [Bates LLC](https://batesai.org). Contact: [help@batesai.org](mailto:help@batesai.org).
 
-## Local beta: 2.3.2
+## Local beta: 2.4.3
+
+This beta fixes the case WoW leaves the pointer captured while the system visibility flag still reads visible: the capture detector's verify window now counts as a hidden cursor, so visibility repair and the backup pointer trigger anyway (throttled, settled buttons still required). Automatic mouse re-link stays off.
 
 This beta fixes gameplay interference from the previous cursor recovery implementation. That implementation repeatedly reconnected the mouse to the cursor, tracked a separate virtual pointer, and warped the real pointer after mouse-button release. Those operations could interfere with WoW's relative mouse capture and make the overlay appear disconnected from actual clicks.
 

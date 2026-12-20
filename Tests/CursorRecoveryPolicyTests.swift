@@ -233,6 +233,32 @@ enum CursorRecoveryPolicyTests {
         // Undelivered fire backs off too.
         cap.fireNotDelivered()
         precondition(!cap.verifying && cap.misses == 1 && cap.cooldown == 10)
+        // Capture fallback: WoW frontmost and frozen while the global flag
+        // still reads visible. Both repair and backup must trigger anyway.
+        var capPolicy = CursorRecoveryPolicy()
+        func capAttempt(_ now: Double, visible: Bool, suspected: Bool,
+                        operationSucceeds: Bool = true) -> Bool {
+            capPolicy.observe(buttons: 0, now: now)
+            return capPolicy.attemptRestore(enabled: true, isTarget: true, buttons: 0,
+                                            cursorVisible: visible, now: now,
+                                            captureSuspected: suspected) { operationSucceeds }
+        }
+        precondition(!capAttempt(500, visible: false, suspected: false)) // Settle first.
+        precondition(!capAttempt(500.1, visible: true, suspected: false))
+        precondition(!capAttempt(500.2, visible: true, suspected: true)) // Grace period.
+        precondition(capAttempt(500.35, visible: true, suspected: true)) // Repairs despite flag.
+        precondition(!capAttempt(500.9, visible: true, suspected: true)) // Still throttled.
+        var capOverlay = CursorRecoveryPolicy()
+        func capShow(_ now: Double, visible: Bool, suspected: Bool) -> Bool {
+            capOverlay.shouldShowOverlay(enabled: true, isTarget: true,
+                                         overlayEnabled: true, buttons: 0,
+                                         cursorVisible: visible, now: now,
+                                         captureSuspected: suspected)
+        }
+        precondition(!capShow(600, visible: true, suspected: false))
+        precondition(!capShow(600.1, visible: true, suspected: true))
+        precondition(capShow(600.41, visible: true, suspected: true))
+        precondition(!capShow(601, visible: true, suspected: false))
         print("Cursor recovery policy passed (captured-pointer detector too): holds, release settling, throttling, focus, pause, manual, overlay, explicit/stalled reconnect, failed API consumption, edge/subpixel rejection, explicit foreground rescue and one-attempt consumption, backup pointer only while the native cursor is hidden.")
     }
 }
