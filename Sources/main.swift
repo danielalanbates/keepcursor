@@ -1,10 +1,10 @@
 // KeepCursor — cursor visibility recovery without changing game mouse input.
 // All rights reserved. Copyright (c) 2026 Bates LLC / Daniel Bates.
 //
-// WoW owns relative mouse capture, button state, and cursor position. KeepCursor
-// restores visibility after mouse buttons have settled and displays a fallback
-// at the real click position. A reconnect is a single explicit repair or requires
-// evidence of physical movement with a stalled native pointer. It never warps.
+// WoW owns mouse capture, button state and cursor position. KeepCursor only makes
+// the cursor visible (and keeps its size) once mouse buttons have settled, and
+// shows a backup pointer at the real position. It never moves or re-links the
+// pointer and never sends input.
 
 import AppKit
 import CoreGraphics
@@ -228,40 +228,15 @@ enum CursorFixer {
         return mask
     }
 
-    /// Explicit rescue may repair the current foreground app, including the
-    /// desktop. It never activates an app, posts input, or changes cursor position.
-    static func rescueCursorNow(expectedPID: pid_t) -> (CursorReconnectResult, Int32?) {
+    /// A requested restore works on whichever app is in front, including the
+    /// desktop. It makes the cursor visible and changes nothing else.
+    static func rescueCursorNow(expectedPID: pid_t) -> CursorRescueResult {
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPID,
               NSEvent.pressedMouseButtons == 0,
               buttonMask(.hidSystemState) == 0,
-              buttonMask(.combinedSessionState) == 0 else { return (.deferred, nil) }
-        let result = CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
-        NSLog("KeepCursor explicit foreground rescue result: %d", result.rawValue)
-        // Native visibility is a separate best-effort operation, even if the
-        // association API is rejected for this background helper.
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPID,
-           NSEvent.pressedMouseButtons == 0,
-           buttonMask(.hidSystemState) == 0,
-           buttonMask(.combinedSessionState) == 0 {
-            SkyLightCursor.forceShow()
-            for _ in 0..<8 { CGDisplayShowCursor(CGMainDisplayID()) }
-        }
-        return (result == .success ? .succeeded : .failed, result.rawValue)
-    }
-
-    /// Single input reconnect after an explicit request or verified pointer stall.
-    /// This final live guard is essential even when a delayed policy approved it.
-    static func reconnectMouse(expectedPID: pid_t?) -> CursorReconnectResult {
-        guard let expectedPID, Settings.shared.enabled, frontmostIsTarget(),
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == expectedPID,
-              NSEvent.pressedMouseButtons == 0 else { return .deferred }
-        let result = CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
-        NSLog("KeepCursor one-shot reconnect result: %d", result.rawValue)
-        if result != .success {
-            NSLog("KeepCursor one-shot reconnect failed: %d", result.rawValue)
-            return .failed
-        }
-        _ = restoreVisibility()
+              buttonMask(.combinedSessionState) == 0 else { return .deferred }
+        SkyLightCursor.forceShow()
+        for _ in 0..<8 { CGDisplayShowCursor(CGMainDisplayID()) }
         return .succeeded
     }
 
@@ -552,11 +527,6 @@ final class CursorSizeMenuView: NSView {
 // MARK: - Application Delegate
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    /// Automatic re-link of the mouse (CGAssociateMouseAndMouseCursorPosition on a
-    /// backoff timer, up to every 120 s). WoW reads the jump as camera movement, so it is
-    /// OFF (owner request 2026-12-10: no mouse movement from the app). The explicit
-    /// rescue hotkey still re-links on demand, and the visibility restore is unchanged.
-    static let automaticReconnect = false
     private var statusItem: NSStatusItem!
     private var menu = NSMenu()
     private var gameLoopTimer: Timer?
@@ -564,22 +534,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let settings = Settings.shared
 
     private var recovery = CursorRecoveryPolicy()
-    private let captureUnlocker = CaptureUnlocker()
-    private var captureItem: NSMenuItem?
+    private let captureWatcher = CaptureWatcher()
     private var restoreCount = 0
     private var activationGeneration = 0
-    private var globalMouseMonitor: Any?
     private var lastNativePosition = NSEvent.mouseLocation
-    private var startupReconnectRequested = CommandLine.arguments.contains("--recover-pointer-once")
-    private let startupRecoveryDeadline = ProcessInfo.processInfo.systemUptime + 60
-    private var startupRecoveryPID: pid_t?
-    private var reconnectVerification: (pid: pid_t, position: CGPoint, deadline: Double)?
     private var explicitRescue = ExplicitCursorRescue()
-    private var lastRescueResult: Int32?
-    private var lastRescuePID: pid_t?
     private var gameTicks = 0
     private var captureFallbackUntil = -Double.infinity
-    private var physicalMotionEvents = 0
     private var lastDiagnosticsWrite = -Double.infinity
     private let diagnosticsURL: URL? = {
         let arguments = CommandLine.arguments
@@ -596,9 +557,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ note: Notification) {
         setupStatusItem()
-        captureUnlocker.isEnabled = { Settings.shared.enabled }
-        captureUnlocker.onChange = { [weak self] in self?.refreshMenuTitle() }
-        captureUnlocker.start()
+        captureWatcher.isEnabled = { Settings.shared.enabled }
+        captureWatcher.start()
         refreshMenuTitle()
 
         // 1. App-activation notification: instant burst on Cmd-Tab back to WoW
@@ -613,13 +573,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 SkyLightCursor.enforceScale(Float(Settings.shared.cursorScale))
             }
         }, nil)
-
-        // Passive evidence for a frozen pointer. Events pass through to the game.
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [
-            .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged
-        ]) { [weak self] event in
-            self?.observePhysicalMotion(event)
-        }
 
         // The timer observes mouse position/buttons; it never posts input events.
         gameLoopTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] _ in
@@ -667,12 +620,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hidButtons: CursorFixer.buttonMask(.hidSystemState),
             sessionButtons: CursorFixer.buttonMask(.combinedSessionState), now: now
         ) { pid in
-            let (outcome, error) = CursorFixer.rescueCursorNow(expectedPID: pid)
-            if let error {
-                lastRescueResult = error
-                lastRescuePID = pid
-            }
-            return outcome
+            CursorFixer.rescueCursorNow(expectedPID: pid)
         }
         if result == .succeeded { noteRestore() }
         if explicitRescue.state != previousState { writeDiagnostics(force: true) }
@@ -686,7 +634,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lastDiagnosticsWrite = now
         let front = NSWorkspace.shared.frontmostApplication
         let frontPID = front?.processIdentifier
-        var snapshot: [String: Any] = [
+        let snapshot: [String: Any] = [
             "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
             "process_id": ProcessInfo.processInfo.processIdentifier,
             "uptime_seconds": now,
@@ -698,17 +646,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "event_buttons": NSEvent.pressedMouseButtons,
             "hid_buttons": CursorFixer.buttonMask(.hidSystemState),
             "session_buttons": CursorFixer.buttonMask(.combinedSessionState),
-            "motion_monitor_installed": globalMouseMonitor != nil,
-            "physical_motion_events": physicalMotionEvents,
             "hotkey_handler_status": hotkey?.handlerStatus ?? -1,
             "hotkey_registration_status": hotkey?.registrationStatus ?? -1,
             "explicit_rescue_pending": explicitRescue.pending,
             "explicit_rescue_state": explicitRescue.state,
-            "explicit_rescue_attempts": explicitRescue.attempts,
-            "legacy_target_request_pending": startupReconnectRequested
+            "explicit_rescue_attempts": explicitRescue.attempts
         ]
-        if let lastRescueResult { snapshot["last_association_error"] = lastRescueResult }
-        if let lastRescuePID { snapshot["last_rescue_pid"] = lastRescuePID }
         do {
             let data = try JSONSerialization.data(withJSONObject: snapshot, options: [.prettyPrinted, .sortedKeys])
             try data.write(to: diagnosticsURL, options: .atomic)
@@ -716,31 +659,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } catch {
             NSLog("KeepCursor diagnostic snapshot write failed")
         }
-    }
-
-    private func observePhysicalMotion(_ event: NSEvent) {
-        physicalMotionEvents += 1
-        guard settings.enabled, CursorFixer.frontmostIsTarget() else { return }
-        let mouse = NSEvent.mouseLocation
-        let moved = mouse != lastNativePosition
-        lastNativePosition = mouse
-        if let verification = reconnectVerification,
-           NSWorkspace.shared.frontmostApplication?.processIdentifier == verification.pid,
-           NSEvent.pressedMouseButtons == 0, moved, mouse != verification.position {
-            NSLog("KeepCursor native pointer movement observed after reconnect")
-            reconnectVerification = nil
-        }
-        // A normal screen-edge clamp is not a stalled game pointer.
-        let atEdge = NSScreen.screens.contains { screen in
-            let frame = screen.frame
-            return frame.insetBy(dx: -1, dy: -1).contains(mouse)
-                && (abs(mouse.x - frame.minX) <= 1 || abs(mouse.x - frame.maxX) <= 1
-                    || abs(mouse.y - frame.minY) <= 1 || abs(mouse.y - frame.maxY) <= 1)
-        }
-        recovery.recordMotion(cursorMoved: moved,
-                              deltaDistance: hypot(event.deltaX, event.deltaY),
-                              atScreenEdge: atEdge, buttons: NSEvent.pressedMouseButtons,
-                              now: ProcessInfo.processInfo.systemUptime)
     }
 
     private func gameTick() {
@@ -751,7 +669,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recovery.observe(buttons: buttons, now: now)
         let mouse = NSEvent.mouseLocation
         if mouse != lastNativePosition {
-            recovery.nativePointerMoved()
             lastNativePosition = mouse
             captureFallbackUntil = -Double.infinity
         }
@@ -760,10 +677,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // frozen) counts as a hidden cursor even when the global visibility
         // flag still reads visible. The latch survives the 2 s verify window
         // so the backup pointer and visibility repair persist while frozen.
-        if captureUnlocker.detector.verifying {
+        if captureWatcher.detector.verifying {
             captureFallbackUntil = now + CapturedPointerDetector.verifyWindow
         }
-        let captureSuspected = captureUnlocker.detector.verifying || now < captureFallbackUntil
+        let captureSuspected = captureWatcher.detector.verifying || now < captureFallbackUntil
 
         // Show the backup pointer only while the game's own cursor is hidden
         // (CGCursorIsVisible reads WindowServer's global state, so it sees WoW
@@ -785,37 +702,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         serviceExplicitRescue(now: now)
         writeDiagnostics()
-        let targetPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        if startupReconnectRequested,
-           now > startupRecoveryDeadline || (startupRecoveryPID != nil && startupRecoveryPID != targetPID) {
-            startupReconnectRequested = false
-            startupRecoveryPID = nil
-            recovery.cancelReconnectRequest()
-        }
-        if let verification = reconnectVerification,
-           now > verification.deadline || targetPID != verification.pid {
-            NSLog("KeepCursor reconnect movement not verified before timeout or focus change")
-            reconnectVerification = nil
-        }
         guard settings.enabled, isTarget else { return }
-        if startupReconnectRequested && AppDelegate.automaticReconnect {
-            if startupRecoveryPID == nil { startupRecoveryPID = targetPID }
-            recovery.requestReconnect()
-        }
-        if AppDelegate.automaticReconnect, recovery.attemptReconnect(enabled: settings.enabled, isTarget: isTarget,
-                                     buttons: buttons, now: now, reconnect: {
-            let result = CursorFixer.reconnectMouse(expectedPID: targetPID)
-            if result != .deferred {
-                startupReconnectRequested = false
-                startupRecoveryPID = nil
-            }
-            if result == .succeeded, let targetPID {
-                reconnectVerification = (targetPID, NSEvent.mouseLocation, now + 10)
-            }
-            return result
-        }) {
-            noteRestore(flash: false)
-        }
         // Repair a missing native cursor only after release has settled. Visibility
         // repairs are limited to once per second, without association or warps.
         // A suspected capture repairs even when the visibility flag reads visible.
@@ -858,11 +745,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let status = NSMenuItem(title: statusLine(), action: nil, keyEquivalent: "")
         status.isEnabled = false
         menu.addItem(status)
-        let capture = NSMenuItem(title: captureUnlocker.statusLine(),
-                                 action: #selector(openPermissionSettings), keyEquivalent: "")
-        capture.target = self
-        captureItem = capture
-        menu.addItem(capture)
         menu.addItem(.separator())
 
         let pauseItem = NSMenuItem(title: settings.enabled ? "Pause KeepCursor" : "Resume KeepCursor",
@@ -972,17 +854,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return restoreCount > 0 ? "\(base) · restored \(restoreCount)×" : base
     }
 
-    @objc private func openPermissionSettings() {
-        let pane = captureUnlocker.accessibilityGranted
-            ? "Privacy_ListenEvent" : "Privacy_Accessibility"
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
     private func refreshMenuTitle() {
         menu.items.first?.title = statusLine()
-        captureItem?.title = captureUnlocker.statusLine()
     }
 
     // MARK: Actions
@@ -997,19 +870,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 as? NSRunningApplication,
               CursorFixer.isWoW(app)
                 || (settings.watchAllGames && CursorFixer.looksLikeFullscreenGame(app)) else {
-            // An unbound startup request waits for the first game focus. Once
-            // bound, leaving that target cancels it before any cursor API call.
-            if startupRecoveryPID != nil {
-                startupReconnectRequested = false
-                startupRecoveryPID = nil
-            }
             return
         }
-        if let boundPID = startupRecoveryPID, boundPID != app.processIdentifier {
-            startupReconnectRequested = false
-            startupRecoveryPID = nil
-        }
-
         let generation = activationGeneration
         let targetPID = app.processIdentifier
         for delay in [0.3, 0.6, 0.9] {
@@ -1028,8 +890,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activationGeneration += 1
         recovery.reset()
         captureFallbackUntil = -Double.infinity
-        startupReconnectRequested = false
-        startupRecoveryPID = nil
         if !settings.enabled { CursorOverlayController.shared.hide() }
         rebuildMenu()
     }

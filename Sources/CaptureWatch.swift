@@ -1,13 +1,11 @@
-// KeepCursor — automatic unlock of a pointer WoW left captured.
+// KeepCursor — notices a pointer WoW left captured.
 // All rights reserved. Copyright (c) 2026 Bates LLC / Daniel Bates.
 //
-// Proven 2026-11-25: WoW can leave the OS pointer captured while it is in front.
-// No Apple API from a helper frees it; WoW's own MouselookStart+MouselookStop
-// does. The KeepCursor addon binds that reset to a hidden key (ALT-CTRL-SHIFT-F12)
-// and this class presses that key when CapturedPointerDetector sees the capture.
+// Watches mouse movement only: it never posts input or moves the pointer. While a
+// capture is suspected, the visibility repair and the backup pointer act even if
+// the system still reports the cursor as visible.
 
 import AppKit
-import ApplicationServices
 import CoreGraphics
 
 enum KCLog {
@@ -30,21 +28,16 @@ enum KCLog {
     }
 }
 
-final class CaptureUnlocker {
-    static let unlockKeyCode: CGKeyCode = 111 // kVK_F12; addon binds ALT-CTRL-SHIFT-F12
+final class CaptureWatcher {
     private(set) var detector = CapturedPointerDetector()
     private var tap: CFMachPort?
     private var fallbackMonitor: Any?
     private var retryTimer: Timer?
     private var frontIsWoW = false
-    private var frontPID: pid_t?
     private var tapEvents = 0, monEvents = 0, lastTapEvent = 0.0, beatAt = 0.0, reenables = 0
     var isEnabled: () -> Bool = { true }
-    var onChange: () -> Void = {}
 
-    var accessibilityGranted: Bool { AXIsProcessTrusted() }
     var inputMonitoringGranted: Bool { CGPreflightListenEventAccess() }
-    var usingEventTap: Bool { tap != nil }
 
     func start() {
         updateFront(NSWorkspace.shared.frontmostApplication)
@@ -53,7 +46,6 @@ final class CaptureUnlocker {
         ) { [weak self] note in
             self?.updateFront(note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
         }
-        promptOncePerVersion()
         installTap()
         installFallback()
         // Grants made later take effect without a relaunch; tick also expires verifies.
@@ -67,31 +59,17 @@ final class CaptureUnlocker {
             let now = ProcessInfo.processInfo.systemUptime
             if self.frontIsWoW, now - self.beatAt >= 300 {
                 self.beatAt = now
-                KCLog.write("heartbeat WoW-front tapEvents=\(self.tapEvents) monitorEvents=\(self.monEvents) accessibility=\(self.accessibilityGranted) inputMonitoring=\(self.inputMonitoringGranted)")
+                KCLog.write("heartbeat WoW-front tapEvents=\(self.tapEvents) monitorEvents=\(self.monEvents) inputMonitoring=\(self.inputMonitoringGranted)")
             }
             if self.detector.tick(now: ProcessInfo.processInfo.systemUptime) == .verifyFailed {
-                KCLog.write("unlock NOT verified within \(CapturedPointerDetector.verifyWindow)s (pointer still frozen); next cooldown \(Int(self.detector.cooldown))s")
-                self.onChange()
+                KCLog.write("pointer still frozen after \(CapturedPointerDetector.verifyWindow)s; next check in \(Int(self.detector.cooldown))s")
             }
         }
-        KCLog.write("start v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") ?? "?") accessibility=\(accessibilityGranted) inputMonitoring=\(inputMonitoringGranted) source=\(tap != nil ? "eventTap" : "NSEvent")")
+        KCLog.write("start v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") ?? "?") inputMonitoring=\(inputMonitoringGranted) source=\(tap != nil ? "eventTap" : "NSEvent")")
     }
 
     private func updateFront(_ app: NSRunningApplication?) {
-        frontPID = app?.processIdentifier
         frontIsWoW = app.map { $0.bundleIdentifier?.lowercased().hasPrefix("com.blizzard.worldofwarcraft") == true } ?? false
-    }
-
-    private func promptOncePerVersion() {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
-        let key = "permissionsPromptedFor"
-        guard UserDefaults.standard.string(forKey: key) != version else { return }
-        UserDefaults.standard.set(version, forKey: key)
-        if !accessibilityGranted {
-            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-            _ = AXIsProcessTrustedWithOptions(opts)
-        }
-        if !inputMonitoringGranted { _ = CGRequestListenEventAccess() }
     }
 
     private func installTap() {
@@ -103,7 +81,7 @@ final class CaptureUnlocker {
             eventsOfInterest: mask,
             callback: { _, type, event, refcon in
                 guard let refcon else { return Unmanaged.passUnretained(event) }
-                let me = Unmanaged<CaptureUnlocker>.fromOpaque(refcon).takeUnretainedValue()
+                let me = Unmanaged<CaptureWatcher>.fromOpaque(refcon).takeUnretainedValue()
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
                     if let t = me.tap { CGEvent.tapEnable(tap: t, enable: true) }
                 } else {
@@ -149,60 +127,11 @@ final class CaptureUnlocker {
                                x: Double(mouse.x), y: Double(mouse.y),
                                delta: delta, atScreenEdge: atEdge, now: now) {
         case .fire:
-            if pressUnlockKey() {
-                KCLog.write("captured pointer detected (WoW frontmost, buttons up, pointer frozen); unlock key sent #\(detector.fired)")
-            } else {
-                detector.fireNotDelivered()
-                KCLog.write("captured pointer detected but unlock key NOT sent (accessibility=\(accessibilityGranted), WoW frontmost=\(frontIsWoW)); next cooldown \(Int(detector.cooldown))s")
-            }
-            onChange()
+            KCLog.write("captured pointer suspected (WoW frontmost, buttons up, pointer frozen) #\(detector.fired)")
         case .freed:
-            KCLog.write("pointer moving again: unlock verified (freed \(detector.freed)/\(detector.fired))")
-            onChange()
+            KCLog.write("pointer moving again (\(detector.freed)/\(detector.fired))")
         default:
             break
         }
-    }
-
-    /// Presses ALT-CTRL-SHIFT-F12 as real modifier + key events, only while WoW
-    /// is still frontmost. Requires Accessibility.
-    private func pressUnlockKey() -> Bool {
-        guard accessibilityGranted,
-              let app = NSWorkspace.shared.frontmostApplication,
-              app.bundleIdentifier?.lowercased().hasPrefix("com.blizzard.worldofwarcraft") == true,
-              let src = CGEventSource(stateID: .hidSystemState) else { return false }
-        let mods: [(CGKeyCode, CGEventFlags)] = [(59, .maskControl), (58, .maskAlternate), (56, .maskShift)]
-        var flags: CGEventFlags = []
-        var events: [CGEvent] = []
-        for (key, flag) in mods {
-            flags.insert(flag)
-            guard let e = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: true) else { return false }
-            e.type = .flagsChanged
-            e.flags = flags
-            events.append(e)
-        }
-        for down in [true, false] {
-            guard let e = CGEvent(keyboardEventSource: src, virtualKey: Self.unlockKeyCode, keyDown: down) else { return false }
-            e.flags = flags.union(.maskSecondaryFn)
-            events.append(e)
-        }
-        for (key, flag) in mods.reversed() {
-            flags.remove(flag)
-            guard let e = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: false) else { return false }
-            e.type = .flagsChanged
-            e.flags = flags
-            events.append(e)
-        }
-        for e in events {
-            e.post(tap: .cghidEventTap)
-            usleep(8_000)
-        }
-        return true
-    }
-
-    func statusLine() -> String {
-        let ax = accessibilityGranted ? "on" : "NEEDED"
-        let im = inputMonitoringGranted ? "on" : "off (fallback)"
-        return "Auto-unlock: Accessibility \(ax), Input Monitoring \(im) · freed \(detector.freed)/\(detector.fired)"
     }
 }

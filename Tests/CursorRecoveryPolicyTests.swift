@@ -79,68 +79,11 @@ enum CursorRecoveryPolicyTests {
         precondition(!show(41) && show(41.31))
         overlay.reset() // Focus change restarts the delay.
         precondition(!show(41.32) && show(41.63))
-        var reconnectPolicy = CursorRecoveryPolicy()
-        var reconnectCalls = 0
-        func reconnect(_ now: Double, buttons: Int = 0,
-                       result: CursorReconnectResult = .succeeded) -> Bool {
-            reconnectPolicy.observe(buttons: buttons, now: now)
-            return reconnectPolicy.attemptReconnect(enabled: true, isTarget: true,
-                                                      buttons: buttons, now: now) {
-                reconnectCalls += 1
-                return result
-            }
-        }
-        reconnectPolicy.requestReconnect()
-        precondition(!reconnect(0, buttons: 3))
-        precondition(!reconnect(0.5))
-        precondition(!reconnect(0.74))
-        precondition(reconnect(0.75)) // Explicit recovery once, after released buttons settle.
-        precondition(!reconnect(4)) // Pending request was consumed.
-        precondition(reconnectCalls == 1)
-
-        reconnectPolicy.requestReconnect()
-        precondition(!reconnect(4.1, result: .failed))
-        precondition(!reconnect(4.2))
-        precondition(!reconnect(7)) // Failed API must not become an automatic retry loop.
-        precondition(reconnectCalls == 2)
-
-        reconnectPolicy.requestReconnect()
-        precondition(!reconnect(7.1, result: .deferred)) // Final input guard changed.
-        precondition(reconnect(7.2)) // Deferred guard did not consume the explicit request.
-        reconnectPolicy.requestReconnect()
-        reconnectPolicy.reset() // Focus loss/pause cancels a bound request.
-        precondition(!reconnect(10))
-        precondition(!reconnect(10.3))
-
-        for time in [11.0, 11.1, 11.2, 11.3] {
-            reconnectPolicy.recordMotion(cursorMoved: false, deltaDistance: 4,
-                                         atScreenEdge: false, buttons: 0, now: time)
-        }
-        precondition(reconnect(11.3)) // Real deltas with fixed native position establish a stall.
-        let afterStall = reconnectCalls
-        for time in [13.0, 13.1, 13.2, 13.3] {
-            reconnectPolicy.recordMotion(cursorMoved: false, deltaDistance: 4,
-                                         atScreenEdge: false, buttons: 0, now: time)
-        }
-        precondition(!reconnect(13.3)) // A persistent stall is single-use, even after cooldown.
-        precondition(reconnectCalls == afterStall)
-        reconnectPolicy.nativePointerMoved() // Only actual movement or a held-button episode rearms.
-        for time in [14.0, 14.1, 14.2, 14.3] {
-            reconnectPolicy.recordMotion(cursorMoved: false, deltaDistance: 4,
-                                         atScreenEdge: true, buttons: 0, now: time)
-        }
-        precondition(!reconnect(14.3)) // Normal screen-edge clamp is not a stalled pointer.
-        reconnectPolicy.nativePointerMoved()
-        for time in [15.0, 15.1, 15.2, 15.3] {
-            reconnectPolicy.recordMotion(cursorMoved: false, deltaDistance: 0.1,
-                                         atScreenEdge: false, buttons: 0, now: time)
-        }
-        precondition(!reconnect(15.3)) // Subpixel rounding is not evidence of a stalled cursor.
         var explicit = ExplicitCursorRescue()
         var explicitCalls = 0
         func rescue(_ now: Double, pid: Int32? = 59662, event: Int = 0,
                     hid: UInt64 = 0, session: UInt64 = 0,
-                    result: CursorReconnectResult = .succeeded) -> CursorReconnectResult? {
+                    result: CursorRescueResult = .succeeded) -> CursorRescueResult? {
             explicit.service(frontPID: pid, eventButtons: event, hidButtons: hid,
                              sessionButtons: session, now: now) { observedPID in
                 precondition(observedPID == pid)
@@ -156,7 +99,7 @@ enum CursorRecoveryPolicyTests {
         precondition(rescue(0.4) == nil)
         precondition(rescue(0.64) == nil)
         precondition(rescue(0.65) == .succeeded) // Current foreground can be Terminal, not a game.
-        precondition(rescue(5) == nil && explicitCalls == 1) // Exactly one API attempt.
+        precondition(rescue(5) == nil && explicitCalls == 1) // Exactly one attempt.
         explicit.request(now: 6)
         precondition(rescue(6) == nil)
         precondition(rescue(6.25, result: .failed) == .failed)
@@ -212,7 +155,7 @@ enum CursorRecoveryPolicyTests {
         precondition(f.count == 1 && f[0] >= 30.4 && f[0] < 30.5, "fires after 0.4 s stall")
         // Verify: pointer moves -> freed, misses reset.
         precondition(mv(31.1, x: 700) == .freed && cap.freed == 1 && cap.misses == 0)
-        // Unverified unlocks back off: 10, 20, 40 s (base 5 s doubles per miss).
+        // A pointer that stays frozen is checked less and less often: 10, 20, 40 s (base 5 s doubles per miss).
         cap = CapturedPointerDetector()
         f = feed(40, 120)
         precondition(f.count >= 4)
@@ -230,9 +173,6 @@ enum CursorRecoveryPolicyTests {
         _ = feed(400, 401, target: false)
         f = feed(401, 402)
         precondition(f.count == 1 && f[0] >= 401.4)
-        // Undelivered fire backs off too.
-        cap.fireNotDelivered()
-        precondition(!cap.verifying && cap.misses == 1 && cap.cooldown == 10)
         // Capture fallback: WoW frontmost and frozen while the global flag
         // still reads visible. Both repair and backup must trigger anyway.
         var capPolicy = CursorRecoveryPolicy()
@@ -259,6 +199,6 @@ enum CursorRecoveryPolicyTests {
         precondition(!capShow(600.1, visible: true, suspected: true))
         precondition(capShow(600.41, visible: true, suspected: true))
         precondition(!capShow(601, visible: true, suspected: false))
-        print("Cursor recovery policy passed (captured-pointer detector too): holds, release settling, throttling, focus, pause, manual, overlay, explicit/stalled reconnect, failed API consumption, edge/subpixel rejection, explicit foreground rescue and one-attempt consumption, backup pointer only while the native cursor is hidden.")
+        print("Cursor recovery policy passed (captured-pointer detector too): holds, release settling, throttling, focus, pause, manual, overlay, edge/subpixel rejection, explicit foreground rescue and one-attempt consumption, backup pointer only while the native cursor is hidden.")
     }
 }
